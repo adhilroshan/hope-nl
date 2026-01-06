@@ -6,13 +6,22 @@ from datasets import load_dataset
 import time
 import sys
 import os
+import psutil
 from datetime import timedelta
-from colorama import Fore, Style, init
 from sentence_transformers import SentenceTransformer
 from transformers import AutoTokenizer
 
-# Initialize color output
-init(autoreset=True)
+# Rich for beautiful terminal UI
+from rich.console import Console
+from rich.live import Live
+from rich.panel import Panel
+from rich.progress import Progress, TextColumn, BarColumn, TaskProgressColumn, TimeRemainingColumn, SpinnerColumn
+from rich.table import Table
+from rich.text import Text
+from rich.layout import Layout
+from rich import box
+
+console = Console()
 
 # ==========================================
 # 1. CONFIGURATION
@@ -114,7 +123,7 @@ class ContinuumMemoryBlock(nn.Module):
 class HOPE(nn.Module):
     def __init__(self, granite_model_name, d_model, n_layers):
         super().__init__()
-        print(f"Loading Granite Backbone: {granite_model_name}...")
+        console.print(f"[yellow]Loading Granite Backbone: {granite_model_name}...[/yellow]")
         self.granite = SentenceTransformer(granite_model_name, device=DEVICE)
         
         # Freeze Granite weights (Slow Memory)
@@ -148,7 +157,7 @@ class HOPE(nn.Module):
         return self.head(h)
 
 # ==========================================
-# 3. ROBUST DATASET (Strict Filter + Dashboard Fix)
+# 3. ROBUST DATASET
 # ==========================================
 
 class SmartTextDataset(IterableDataset):
@@ -163,46 +172,35 @@ class SmartTextDataset(IterableDataset):
         # Parse the user's column preference
         self.target_columns = None
         if target_columns and isinstance(target_columns, str):
-            # Convert "title, text" -> ['title', 'text']
             self.target_columns = [c.strip() for c in target_columns.split(',') if c.strip()]
-            print(f"{Fore.YELLOW}Forcing columns: {self.target_columns}{Style.RESET_ALL}")
+            console.print(f"[yellow]Forcing columns: {self.target_columns}[/yellow]")
         
-        print(f"{Fore.YELLOW}Connecting to Hugging Face Stream: {dataset_name}...{Style.RESET_ALL}")
+        console.print(f"[yellow]Connecting to Hugging Face Stream: {dataset_name}...[/yellow]")
         if dataset_config:
             self.hf_dataset = load_dataset(dataset_name, name=dataset_config, split="train", streaming=True)
         else:
             self.hf_dataset = load_dataset(dataset_name, split="train", streaming=True)
 
     def _process_item(self, item):
-        # Update dashboard info
         if not self.detected_columns:
             self.detected_columns = list(item.keys())
 
-        # --- MODE 1: USER SPECIFIED COLUMNS ---
         if self.target_columns:
             text_parts = []
             for col in self.target_columns:
-                # Get the value if the column exists
                 val = item.get(col)
                 if val and isinstance(val, str) and len(val.strip()) > 0:
                     text_parts.append(val.strip())
-            
-            # If we found data in the requested columns, return it
             if text_parts:
                 return "\n".join(text_parts)
-            return "" # Skip row if requested columns are empty
+            return ""
 
-        # --- MODE 2: AUTO-DETECT (Universal) ---
-        # If config is None, we grab everything that looks like text
-        
-        # Special Case: Wikipedia (Auto-detect Title/Text if not specified)
         if 'text' in item and 'title' in item:
             return f"{item['title']}\n{item['text']}"
             
-        # Fallback: Grab all string columns
         text_parts = []
         for key, value in item.items():
-            if isinstance(value, str) and len(value) > 20: # Filter short IDs
+            if isinstance(value, str) and len(value) > 20:
                 text_parts.append(value)
         
         return "\n".join(text_parts)
@@ -218,12 +216,11 @@ class SmartTextDataset(IterableDataset):
                 if not text or len(text) < 100: 
                     continue 
                 
-                # Use Granite tokenizer with truncation to avoid warnings on huge docs
                 tokens = self.tokenizer.encode(
                     text, 
                     add_special_tokens=False, 
                     truncation=True, 
-                    max_length=8192 # Respect model's absolute limit
+                    max_length=8192
                 )
                 
                 for i in range(0, len(tokens) - self.seq_len, self.seq_len):
@@ -238,54 +235,97 @@ class SmartTextDataset(IterableDataset):
                 continue
 
 # ==========================================
-# 4. TRAINING WITH DASHBOARD
+# 4. RICH DASHBOARD UTILITIES
 # ==========================================
 
-def format_time(seconds):
-    return str(timedelta(seconds=int(seconds)))
+def get_memory_stats():
+    """Get RAM and GPU memory usage"""
+    ram = psutil.Process().memory_info().rss / 1024 / 1024 / 1024  # GB
+    
+    if DEVICE == "cuda":
+        vram_used = torch.cuda.memory_allocated() / 1024 / 1024 / 1024  # GB
+        vram_total = torch.cuda.get_device_properties(0).total_memory / 1024 / 1024 / 1024
+        gpu_name = torch.cuda.get_device_name(0)
+        return ram, vram_used, vram_total, gpu_name
+    return ram, 0, 0, "CPU"
+
+def format_sparkline(values, width=20):
+    """Create a Unicode sparkline from a list of values"""
+    if not values:
+        return "─" * width
+    
+    blocks = "▁▂▃▄▅▆▇█"
+    min_val, max_val = min(values), max(values)
+    range_val = max_val - min_val if max_val != min_val else 1
+    
+    # Take last 'width' values
+    recent = values[-width:]
+    sparkline = ""
+    for v in recent:
+        idx = int((v - min_val) / range_val * (len(blocks) - 1))
+        sparkline += blocks[idx]
+    
+    return sparkline
+
+def make_dashboard(step, max_steps, loss, best_loss, loss_history, speed, lr, preview, elapsed):
+    """Create a Rich dashboard layout"""
+    ram, vram_used, vram_total, gpu_name = get_memory_stats()
+    
+    # Create stats table
+    stats = Table(show_header=False, box=None, padding=(0, 1))
+    stats.add_column(style="cyan")
+    stats.add_column(style="white")
+    stats.add_row("Device", f"{gpu_name}" if DEVICE == "cuda" else DEVICE.upper())
+    stats.add_row("Memory", f"RAM: {ram:.1f}GB" + (f" | VRAM: {vram_used:.1f}/{vram_total:.1f}GB" if DEVICE == "cuda" else ""))
+    stats.add_row("Model", f"{CONFIG['d_model']} dim × {CONFIG['n_layers']} layers")
+    stats.add_row("LR", f"{lr:.2e}")
+    
+    # Loss section
+    trend = "↓" if len(loss_history) > 1 and loss_history[-1] < loss_history[-2] else "↑" if len(loss_history) > 1 else "─"
+    trend_color = "green" if trend == "↓" else "red" if trend == "↑" else "white"
+    sparkline = format_sparkline(loss_history)
+    
+    loss_text = Text()
+    loss_text.append(f"Loss: {loss:.4f}", style="bold red")
+    loss_text.append(f" │ Best: {best_loss:.4f}", style="green")
+    loss_text.append(f" │ Trend: ", style="white")
+    loss_text.append(trend, style=trend_color)
+    loss_text.append(f"\n{sparkline}", style="yellow")
+    
+    # Preview
+    preview_short = preview[:60] + "..." if len(preview) > 60 else preview
+    
+    # Progress
+    pct = step / max_steps * 100
+    eta = timedelta(seconds=int((max_steps - step) * (elapsed / max(step, 1))))
+    elapsed_fmt = str(timedelta(seconds=int(elapsed)))
+    
+    progress_text = Text()
+    bar_width = 30
+    filled = int(bar_width * step / max_steps)
+    progress_text.append("█" * filled, style="green")
+    progress_text.append("░" * (bar_width - filled), style="dim")
+    progress_text.append(f" {pct:.1f}% │ {step}/{max_steps}\n", style="white")
+    progress_text.append(f"Speed: {speed:.0f} tok/s │ Elapsed: {elapsed_fmt} │ ETA: {eta}", style="dim")
+    
+    # Combine into panels
+    layout = Table.grid(padding=0)
+    layout.add_column()
+    layout.add_row(Panel(stats, title="[bold cyan]🧠 HOPE Training[/bold cyan]", subtitle="Stage 1: Wikipedia", border_style="cyan"))
+    layout.add_row(Panel(loss_text, title="[bold yellow]📊 Loss[/bold yellow]", border_style="yellow"))
+    layout.add_row(Panel(f'"{preview_short}"', title="[bold blue]📝 Live Data[/bold blue]", border_style="blue"))
+    layout.add_row(Panel(progress_text, title="[bold green]⏱️ Progress[/bold green]", border_style="green"))
+    
+    return layout
 
 def decode_preview(tensor, tokenizer):
+    """Decode a batch of tokens into readable preview text"""
     try:
-        # Decode first item in batch, first 20 tokens
-        tokens = tensor[0].tolist()[:20] 
+        tokens = tensor[0].tolist()[:25]
         text = tokenizer.decode(tokens)
-        return text.replace('\n', ' ') 
+        return text.replace('\n', ' ')
     except:
         return "..."
-
-def clear_screen():
-    # Cross-platform clear
-    os.system('cls' if os.name == 'nt' else 'clear')
-
-def draw_dashboard(step, max_steps, loss, speed, eta, columns, preview_text):
-    clear_screen()
-    
-    # 1. Header
-    print(f"{Fore.GREEN}=== HOPE NESTED LEARNING DASHBOARD ==={Style.RESET_ALL}")
-    print(f"Device: {Fore.CYAN}{DEVICE}{Style.RESET_ALL} | Model: {CONFIG['d_model']} dim / {CONFIG['n_layers']} layers")
-    print(f"Dataset: {CONFIG['dataset_name']}")
-    
-    # 2. Columns Found
-    col_str = ", ".join(columns) if columns else "Scanning..."
-    print(f"Columns Found: {Fore.YELLOW}[ {col_str} ]{Style.RESET_ALL}")
-    print("-" * 60)
-    
-    # 3. Live Data Preview
-    print(f"{Fore.BLUE}Live Input Data:{Style.RESET_ALL}")
-    print(f"\"{preview_text}...\"")
-    print("-" * 60)
-    
-    # 4. Progress Bar
-    bar_len = 30
-    filled_len = int(bar_len * step // max_steps)
-    bar = '=' * filled_len + '-' * (bar_len - filled_len)
-    
-    print(f"Progress: [{Fore.GREEN}{bar}{Style.RESET_ALL}] {step}/{max_steps}")
-    print(f"Stats:    Loss: {Fore.RED}{loss:.4f}{Style.RESET_ALL} | Speed: {speed:.0f} tok/s | ETA: {eta}")
-    print("-" * 60)
-    
-    # FIX IS HERE: Use Style.DIM instead of Fore.DIM
-    print(f"{Style.DIM}Press Ctrl+C to stop and save.{Style.RESET_ALL}")
 
 def train():
     # Setup
@@ -308,6 +348,7 @@ def train():
     # Resume Logic
     start_step = 0
     if os.path.exists(CONFIG['save_path']):
+        console.print(f"[green]Resuming from {CONFIG['save_path']}...[/green]")
         checkpoint = torch.load(CONFIG['save_path'], map_location=DEVICE)
         if isinstance(checkpoint, dict) and 'model_state' in checkpoint:
             model.load_state_dict(checkpoint['model_state'])
@@ -329,7 +370,6 @@ def train():
     )
     
     loader = DataLoader(dataset, batch_size=CONFIG['batch_size'])
-    
     scaler = torch.amp.GradScaler('cuda') if DEVICE == "cuda" else None
     
     model.train()
@@ -337,93 +377,102 @@ def train():
     step = start_step
     running_loss = 0
     
-    start_time = time.time()
-    last_update_time = time.time()
-    
+    # Rich dashboard state
+    loss_history = []
+    best_loss = float('inf')
     current_preview = "Waiting for data..."
+    start_time = time.time()
+    
+    console.print("[bold green]Starting training with Rich dashboard...[/bold green]")
+    console.print("[dim]Press Ctrl+C to save and exit[/dim]\n")
     
     try:
-        while step < CONFIG['max_steps']:
-            t0 = time.time()
-            optimizer.zero_grad()
+        with Live(make_dashboard(step, CONFIG['max_steps'], 0, best_loss, loss_history, 0, CONFIG['learning_rate'], current_preview, 0), 
+                  console=console, refresh_per_second=4) as live:
             
-            for _ in range(CONFIG['accumulate_grad']):
-                try:
-                    batch = next(iter_loader)
-                except StopIteration:
-                    iter_loader = iter(loader) 
-                    batch = next(iter_loader)
+            while step < CONFIG['max_steps']:
+                t0 = time.time()
+                optimizer.zero_grad()
                 
-                inputs_ids = batch[:, :-1].to(DEVICE)
-                targets = batch[:, 1:].to(DEVICE)
-                
-                # Construct tokens_dict for Granite
-                # We reuse input_ids as token_embeddings input
-                tokens_dict = {
-                    'input_ids': inputs_ids,
-                    'attention_mask': torch.ones_like(inputs_ids).to(DEVICE)
-                }
-                
-                # Capture text for dashboard
-                current_preview = decode_preview(inputs_ids, model.granite.tokenizer)
-                
-                # Mixed precision context
-                autocast_device = "cuda" if DEVICE == "cuda" else "mps" if DEVICE == "mps" else None
-                
-                if autocast_device:
-                    with torch.autocast(device_type=autocast_device):
+                for _ in range(CONFIG['accumulate_grad']):
+                    try:
+                        batch = next(iter_loader)
+                    except StopIteration:
+                        iter_loader = iter(loader) 
+                        batch = next(iter_loader)
+                    
+                    inputs_ids = batch[:, :-1].to(DEVICE)
+                    targets = batch[:, 1:].to(DEVICE)
+                    
+                    tokens_dict = {
+                        'input_ids': inputs_ids,
+                        'attention_mask': torch.ones_like(inputs_ids).to(DEVICE)
+                    }
+                    
+                    # Capture preview text
+                    current_preview = decode_preview(inputs_ids, model.granite.tokenizer)
+                    
+                    # Mixed precision
+                    autocast_device = "cuda" if DEVICE == "cuda" else "mps" if DEVICE == "mps" else None
+                    
+                    if autocast_device:
+                        with torch.autocast(device_type=autocast_device):
+                            logits = model(tokens_dict)
+                            loss = F.cross_entropy(logits.reshape(-1, model.head.out_features), targets.reshape(-1))
+                        
+                        if scaler:
+                            scaler.scale(loss).backward()
+                        else:
+                            loss.backward()
+                    else:
                         logits = model(tokens_dict)
                         loss = F.cross_entropy(logits.reshape(-1, model.head.out_features), targets.reshape(-1))
-                    
-                    if scaler:
-                        scaler.scale(loss).backward()
-                    else:
                         loss.backward()
-                else:
-                    logits = model(tokens_dict)
-                    loss = F.cross_entropy(logits.reshape(-1, model.head.out_features), targets.reshape(-1))
-                    loss.backward()
-                
-                running_loss += loss.item()
+                    
+                    running_loss += loss.item()
 
-            # Gradient clipping to prevent explosion
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            
-            if scaler:
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                optimizer.step()
-            
-            scheduler.step()  # Update learning rate
-            step += 1
-            
-            # --- UPDATE DASHBOARD (Every 0.2s to prevent flicker) ---
-            if time.time() - last_update_time > 0.2:
-                dt = time.time() - t0
-                # Avoid division by zero on first step
-                dt = max(dt, 0.001) 
+                # Gradient clipping
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 
+                if scaler:
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    optimizer.step()
+                
+                scheduler.step()
+                step += 1
+                
+                # Calculate metrics
+                dt = max(time.time() - t0, 0.001)
                 tokens_per_sec = (CONFIG['batch_size'] * CONFIG['seq_len'] * CONFIG['accumulate_grad']) / dt
                 avg_loss = running_loss / CONFIG['accumulate_grad']
                 running_loss = 0
-                eta_seconds = (CONFIG['max_steps'] - step) * dt
                 
-                draw_dashboard(
-                    step, 
-                    CONFIG['max_steps'], 
-                    avg_loss, 
-                    tokens_per_sec, 
-                    format_time(eta_seconds),
-                    dataset.detected_columns, # Pass detected columns
-                    current_preview
-                )
-                last_update_time = time.time()
+                # Track loss history
+                loss_history.append(avg_loss)
+                if len(loss_history) > 100:
+                    loss_history.pop(0)
+                
+                if avg_loss < best_loss:
+                    best_loss = avg_loss
+                
+                elapsed = time.time() - start_time
+                current_lr = scheduler.get_last_lr()[0] * CONFIG['learning_rate']
+                
+                # Update dashboard
+                live.update(make_dashboard(
+                    step, CONFIG['max_steps'], 
+                    avg_loss, best_loss, loss_history,
+                    tokens_per_sec, current_lr,
+                    current_preview, elapsed
+                ))
 
     except KeyboardInterrupt:
-        pass # Handle save below
+        console.print("\n[yellow]Training interrupted. Saving...[/yellow]")
     
-    print(f"\n{Fore.GREEN}Saving to {CONFIG['save_path']}...{Style.RESET_ALL}")
+    # Save checkpoint
+    console.print(f"[green]Saving to {CONFIG['save_path']}...[/green]")
     checkpoint_data = {
         'model_state': model.state_dict(),
         'step': step,
@@ -431,7 +480,8 @@ def train():
         'scheduler_state': scheduler.state_dict()
     }
     torch.save(checkpoint_data, CONFIG['save_path'])
-    print("Done.")
+    console.print("[bold green]Done![/bold green]")
 
 if __name__ == "__main__":
     train()
+
