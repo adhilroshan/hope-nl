@@ -2,12 +2,16 @@ import torch
 import torch.nn.functional as F
 import sys
 import os
-import psutil  # <--- NEW: For memory tracking
+import psutil
 import time
+import argparse
 from colorama import Fore, Style, init
 
 # Import from your training script
 from train_hope import HOPE, CONFIG, DEVICE
+
+# Import tool system
+from tools import TOOLS, parse_tool_call, execute_tool, format_tools_for_prompt
 
 # Initialize colors
 init(autoreset=True)
@@ -20,13 +24,9 @@ def get_memory_usage():
 
 def print_model_stats(model):
     """Calculates and prints model size and memory footprint."""
-    
-    # 1. Count Parameters
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     
-    # 2. Measure Memory
-    # Force a garbage collection/cache clear to get accurate reading
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     elif torch.backends.mps.is_available():
@@ -38,11 +38,8 @@ def print_model_stats(model):
     print(f"Architecture:   HOPE (Nested Learning)")
     print(f"Parameters:     {Fore.YELLOW}{total_params / 1_000_000:.2f} Million{Style.RESET_ALL}")
     
-    # Estimate size on disk (Float32 = 4 bytes per param)
     size_on_disk = (total_params * 4) / 1024 / 1024
     print(f"Est. File Size: {size_on_disk:.1f} MB")
-    
-    # Actual RAM usage of the script
     print(f"Active Memory:  {Fore.CYAN}{current_ram:.1f} MB{Style.RESET_ALL} (Unified/System RAM)")
     
     if DEVICE == "cuda":
@@ -54,26 +51,21 @@ def print_model_stats(model):
 def load_model(path):
     print(f"{Fore.YELLOW}Loading model from {path}...{Style.RESET_ALL}")
     try:
-        # 1. Create the empty architecture
         model = HOPE(CONFIG['granite_model'], CONFIG['d_model'], CONFIG['n_layers'])
         
-        # 2. Load the file from disk (if exists, else it will just be the backbone)
         if os.path.exists(path):
             checkpoint = torch.load(path, map_location=DEVICE)
             
-            # 3. INTELLIGENT UNPACKING
             if isinstance(checkpoint, dict) and 'model_state' in checkpoint:
-                print(f"{Fore.CYAN}Detected Smart Checkpoint (includes training step). Unpacking...{Style.RESET_ALL}")
+                print(f"{Fore.CYAN}Detected Smart Checkpoint. Unpacking...{Style.RESET_ALL}")
                 state_dict = checkpoint['model_state']
             else:
                 state_dict = checkpoint
                 
-            # 4. Inject weights into model
             model.load_state_dict(state_dict, strict=False)
         else:
-            print(f"{Fore.CYAN}No checkpoint found at {path}. Using raw Granite backbone + uninitialized HOPE layers.{Style.RESET_ALL}")        
+            print(f"{Fore.CYAN}No checkpoint found at {path}. Using raw backbone.{Style.RESET_ALL}")        
         
-        # --- OPTIMIZATION: Use Half Precision (FP16) for Mac/MPS and CUDA ---
         if DEVICE in ["mps", "cuda"]:
             print(f"{Fore.YELLOW}Optimizing for GPU (Half Precision)...{Style.RESET_ALL}")
             model = model.half()
@@ -84,18 +76,22 @@ def load_model(path):
         
     except FileNotFoundError:
         print(f"{Fore.RED}Error: Model file '{path}' not found.{Style.RESET_ALL}")
-        print(f"Current Config points to: {CONFIG['save_path']}")
         sys.exit(1)
     except RuntimeError as e:
-        print(f"{Fore.RED}Architecture Mismatch!{Style.RESET_ALL}")
-        print("Your saved model has different dimensions than your current CONFIG.")
-        print(f"Error details: {e}")
+        print(f"{Fore.RED}Architecture Mismatch: {e}{Style.RESET_ALL}")
         sys.exit(1)
 
-def generate_response(model, prompt, max_new_tokens=150, temperature=0.7):
-    # 1. Encode Prompt using Granite tokenizer
+def generate_response(model, prompt, max_new_tokens=150, temperature=0.7, tools_enabled=False):
     tokenizer = model.granite.tokenizer
-    input_ids = tokenizer.encode(prompt, add_special_tokens=False)
+    
+    # If tools are enabled, inject tool definitions
+    if tools_enabled:
+        tools_prompt = format_tools_for_prompt()
+        full_prompt = f"{tools_prompt}\n\nQuery: {prompt}\nResponse:"
+    else:
+        full_prompt = prompt
+    
+    input_ids = tokenizer.encode(full_prompt, add_special_tokens=False)
     x = torch.tensor([input_ids], dtype=torch.long).to(DEVICE)
     
     print(f"\n{Fore.CYAN}HOPE: {Style.RESET_ALL}", end="")
@@ -104,7 +100,6 @@ def generate_response(model, prompt, max_new_tokens=150, temperature=0.7):
     start_time = time.time()
     
     for _ in range(max_new_tokens):
-        # Prepare tokens_dict for Granite-based forward pass
         tokens_dict = {
             'input_ids': x,
             'attention_mask': torch.ones_like(x).to(DEVICE)
@@ -120,11 +115,11 @@ def generate_response(model, prompt, max_new_tokens=150, temperature=0.7):
         x = torch.cat((x, next_token), dim=1)
         token_int = next_token.item()
         
-        if token_int == tokenizer.eos_token_id: break 
+        if token_int == tokenizer.eos_token_id:
+            break
         
         generated_ids.append(token_int)
         
-        # Stream the token
         decoded_part = tokenizer.decode([token_int])
         sys.stdout.write(decoded_part)
         sys.stdout.flush()
@@ -134,18 +129,43 @@ def generate_response(model, prompt, max_new_tokens=150, temperature=0.7):
     num_tokens = len(generated_ids)
     tps = num_tokens / duration if duration > 0 else 0
     
+    response_text = tokenizer.decode(generated_ids)
+    
+    # Check for tool calls
+    if tools_enabled and "<tool_call>" in response_text:
+        tool_call = parse_tool_call(response_text)
+        if tool_call:
+            print(f"\n{Fore.MAGENTA}[Tool Call Detected]{Style.RESET_ALL}")
+            print(f"  Function: {tool_call.get('name', 'unknown')}")
+            print(f"  Args: {tool_call.get('arguments', tool_call.get('args', {}))}")
+            
+            result = execute_tool(tool_call)
+            print(f"  {Fore.GREEN}Result: {result}{Style.RESET_ALL}")
+    
     print(f"\n\n{Fore.YELLOW}[Stats: {num_tokens} tokens | {duration:.2f}s | {tps:.1f} tok/s]{Style.RESET_ALL}")
-    return tokenizer.decode(generated_ids)
+    return response_text
 
 def main():
-    # Use the English model path
-    model_path = CONFIG['save_path']  # Will use hope_en_deep.pth from CONFIG
+    parser = argparse.ArgumentParser(description="HOPE Chat with Tool Calling")
+    parser.add_argument("--tools", action="store_true", help="Enable tool calling mode")
+    parser.add_argument("--model", type=str, default=None, help="Model checkpoint path")
+    args = parser.parse_args()
     
-    # 1. Load
+    # Determine model path
+    if args.model:
+        model_path = args.model
+    elif args.tools and os.path.exists("hope_tool_calling.pth"):
+        model_path = "hope_tool_calling.pth"
+    else:
+        model_path = CONFIG['save_path']
+    
     model = load_model(model_path)
-    
-    # 2. Show Stats (The new part)
     print_model_stats(model)
+    
+    if args.tools:
+        print(f"{Fore.GREEN}Tool Calling Mode ENABLED{Style.RESET_ALL}")
+        print(format_tools_for_prompt())
+        print("-" * 50)
     
     print("Interactive Console - Type 'quit' to exit")
     print("-" * 50)
@@ -159,10 +179,7 @@ def main():
             if not user_input.strip():
                 continue
                 
-            generate_response(model, user_input)
-            
-            # Optional: Show memory spike after generation
-            # print(f"{Fore.BLACK}{Style.DIM}[Mem: {get_memory_usage():.0f}MB]{Style.RESET_ALL}")
+            generate_response(model, user_input, tools_enabled=args.tools)
             
         except KeyboardInterrupt:
             print("\nExiting...")
@@ -170,3 +187,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

@@ -21,31 +21,52 @@ Input → IBM Granite (Frozen) → SelfModifyingLayer → 32x CMS Blocks → Out
 pip install torch sentence-transformers colorama datasets psutil transformers
 ```
 
-### Train
+### Train (Stage 1: Language Understanding)
 ```bash
 python train_hope.py
 # Press Ctrl+C to save and exit anytime
 ```
 
+### Train (Stage 2: Tool Calling)
+```bash
+python train_tools.py
+# Requires Stage 1 checkpoint
+```
+
 ### Chat
 ```bash
-python chat.py
+python chat.py           # Normal mode
+python chat.py --tools   # Tool calling mode
 ```
+
+## 🛠️ Tool Calling
+
+After Stage 2 training, HOPE can call tools:
+
+```bash
+python chat.py --tools
+> What's the weather in Paris?
+# Model: <tool_call>{"name": "weather", "arguments": {"city": "Paris"}}</tool_call>
+# [Tool Call Detected]
+#   Function: weather
+#   Result: Sunny, 20°C
+```
+
+**Available Tools:** `weather`, `iot_control`, `calculator`, `search`
 
 ## 📁 Project Structure
 
 ```
 hope/
-├── train_hope.py     # Training script with live dashboard
-├── chat.py           # Interactive chat interface
+├── train_hope.py     # Stage 1: Wikipedia training
+├── train_tools.py    # Stage 2: Tool calling fine-tune
+├── chat.py           # Interactive chat (supports --tools)
+├── tools.py          # Tool registry + execution
 ├── app.py            # Optional Gradio web UI
-├── README.md         # This file
+├── README.md
 ├── docs/
-│   └── 17710_Nested_Learning_The_Illu.pdf  # Original paper
-└── legacy/
-    ├── hope_gen.py          # Original simple implementation
-    ├── train_gen.py         # Original training script
-    └── run_tool.py          # Original tool-calling demo
+│   └── 17710_Nested_Learning_The_Illu.pdf
+└── legacy/           # Original implementation
 ```
 
 ## ⚙️ Configuration
@@ -58,11 +79,11 @@ Edit `CONFIG` in `train_hope.py`:
 | `n_layers` | 32 | CMS layer count |
 | `batch_size` | 4 | Batch size (reduce if OOM) |
 | `max_steps` | 10000 | Training iterations |
-| `max_samples` | 50000 | Wikipedia articles |
 
 ## 📖 References
 
-- [Nested Learning: The Illusion of Deep Learning Architectures](docs/17710_Nested_Learning_The_Illu.pdf)
+- [Nested Learning Paper](docs/17710_Nested_Learning_The_Illu.pdf)
+- [Salesforce xLAM Dataset](https://huggingface.co/datasets/Salesforce/xlam-function-calling-60k)
 - [IBM Granite Embeddings](https://huggingface.co/ibm-granite/granite-embedding-small-english-r2)
 
 ## 📜 License
