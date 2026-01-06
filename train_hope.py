@@ -268,53 +268,76 @@ def format_sparkline(values, width=20):
     return sparkline
 
 def make_dashboard(step, max_steps, loss, best_loss, loss_history, speed, lr, preview, elapsed):
-    """Create a Rich dashboard layout"""
+    """Create a clean, modern Rich dashboard layout"""
     ram, vram_used, vram_total, gpu_name = get_memory_stats()
     
-    # Create stats table
-    stats = Table(show_header=False, box=None, padding=(0, 1))
-    stats.add_column(style="cyan")
-    stats.add_column(style="white")
-    stats.add_row("Device", f"{gpu_name}" if DEVICE == "cuda" else DEVICE.upper())
-    stats.add_row("Memory", f"RAM: {ram:.1f}GB" + (f" | VRAM: {vram_used:.1f}/{vram_total:.1f}GB" if DEVICE == "cuda" else ""))
-    stats.add_row("Model", f"{CONFIG['d_model']} dim × {CONFIG['n_layers']} layers")
-    stats.add_row("LR", f"{lr:.2e}")
-    
-    # Loss section
-    trend = "↓" if len(loss_history) > 1 and loss_history[-1] < loss_history[-2] else "↑" if len(loss_history) > 1 else "─"
-    trend_color = "green" if trend == "↓" else "red" if trend == "↑" else "white"
-    sparkline = format_sparkline(loss_history)
-    
-    loss_text = Text()
-    loss_text.append(f"Loss: {loss:.4f}", style="bold red")
-    loss_text.append(f" │ Best: {best_loss:.4f}", style="green")
-    loss_text.append(f" │ Trend: ", style="white")
-    loss_text.append(trend, style=trend_color)
-    loss_text.append(f"\n{sparkline}", style="yellow")
-    
-    # Preview
-    preview_short = preview[:60] + "..." if len(preview) > 60 else preview
-    
-    # Progress
+    # Calculate progress
     pct = step / max_steps * 100
     eta = timedelta(seconds=int((max_steps - step) * (elapsed / max(step, 1))))
     elapsed_fmt = str(timedelta(seconds=int(elapsed)))
     
-    progress_text = Text()
-    bar_width = 30
-    filled = int(bar_width * step / max_steps)
-    progress_text.append("█" * filled, style="green")
-    progress_text.append("░" * (bar_width - filled), style="dim")
-    progress_text.append(f" {pct:.1f}% │ {step}/{max_steps}\n", style="white")
-    progress_text.append(f"Speed: {speed:.0f} tok/s │ Elapsed: {elapsed_fmt} │ ETA: {eta}", style="dim")
+    # Trend indicator
+    trend = "▼" if len(loss_history) > 1 and loss_history[-1] < loss_history[-2] else "▲" if len(loss_history) > 1 else "-"
+    trend_color = "green" if trend == "▼" else "red" if trend == "▲" else "dim"
+    sparkline = format_sparkline(loss_history, width=30)
     
-    # Combine into panels
-    layout = Table.grid(padding=0)
+    # Main stats table
+    main_table = Table(box=box.ROUNDED, border_style="bright_black", padding=(0, 1), expand=True)
+    main_table.add_column("", style="dim", width=12)
+    main_table.add_column("", style="white")
+    main_table.add_column("", style="dim", width=12, justify="right")
+    main_table.add_column("", style="white", justify="right")
+    
+    # Row 1: Device & Loss
+    loss_str = f"[bold]{loss:.4f}[/bold]"
+    main_table.add_row(
+        "Device", gpu_name if DEVICE == "cuda" else DEVICE.upper(),
+        "Loss", loss_str
+    )
+    
+    # Row 2: Memory & Best
+    mem_str = f"{vram_used:.1f}/{vram_total:.1f} GB" if DEVICE == "cuda" else f"{ram:.1f} GB RAM"
+    best_str = f"[green]{best_loss:.4f}[/green] [{trend_color}]{trend}[/{trend_color}]"
+    main_table.add_row(
+        "VRAM" if DEVICE == "cuda" else "RAM", mem_str,
+        "Best", best_str
+    )
+    
+    # Row 3: LR & Speed
+    main_table.add_row(
+        "LR", f"{lr:.2e}",
+        "Speed", f"{speed:,.0f} tok/s"
+    )
+    
+    # Progress bar
+    bar_width = 40
+    filled = int(bar_width * step / max_steps)
+    bar = f"[green]{'━' * filled}[/green][dim]{'━' * (bar_width - filled)}[/dim]"
+    progress_str = f"{bar}  [bold]{pct:.1f}%[/bold]  {step:,}/{max_steps:,}"
+    time_str = f"[dim]Elapsed:[/dim] {elapsed_fmt}  [dim]ETA:[/dim] {eta}"
+    
+    # Sparkline panel
+    spark_text = Text()
+    spark_text.append(sparkline, style="yellow")
+    
+    # Preview (truncated)
+    preview_short = preview[:70] + "..." if len(preview) > 70 else preview
+    
+    # Build layout
+    layout = Table.grid(padding=0, expand=True)
     layout.add_column()
-    layout.add_row(Panel(stats, title="[bold cyan]🧠 HOPE Training[/bold cyan]", subtitle="Stage 1: Wikipedia", border_style="cyan"))
-    layout.add_row(Panel(loss_text, title="[bold yellow]📊 Loss[/bold yellow]", border_style="yellow"))
-    layout.add_row(Panel(f'"{preview_short}"', title="[bold blue]📝 Live Data[/bold blue]", border_style="blue"))
-    layout.add_row(Panel(progress_text, title="[bold green]⏱️ Progress[/bold green]", border_style="green"))
+    
+    # Header
+    header = Text()
+    header.append("HOPE Training", style="bold cyan")
+    header.append("  │  ", style="dim")
+    header.append("Stage 1: Wikipedia", style="dim italic")
+    
+    layout.add_row(Panel(header, box=box.HORIZONTALS, border_style="cyan", padding=(0, 1)))
+    layout.add_row(main_table)
+    layout.add_row(Panel(spark_text, title="[dim]Loss History[/dim]", box=box.ROUNDED, border_style="bright_black", padding=(0, 1)))
+    layout.add_row(Panel(f'[dim]"[/dim]{preview_short}[dim]"[/dim]', title="[dim]Sample[/dim]", box=box.ROUNDED, border_style="bright_black", padding=(0, 1)))
+    layout.add_row(Panel(f"{progress_str}\n{time_str}", box=box.ROUNDED, border_style="green", padding=(0, 1)))
     
     return layout
 

@@ -125,60 +125,90 @@ def format_sparkline(values, width=20):
     return sparkline
 
 def make_tool_dashboard(step, max_steps, loss, best_loss, loss_history, speed, lr, query, answer, elapsed):
-    """Create a Rich dashboard for tool fine-tuning"""
+    """Create a clean, modern Rich dashboard for tool fine-tuning"""
+    from rich import box
     ram, vram_used, vram_total, gpu_name = get_memory_stats()
     
-    # Stats table
-    stats = Table(show_header=False, box=None, padding=(0, 1))
-    stats.add_column(style="magenta")
-    stats.add_column(style="white")
-    stats.add_row("Device", f"{gpu_name}" if DEVICE == "cuda" else DEVICE.upper())
-    stats.add_row("Memory", f"RAM: {ram:.1f}GB" + (f" | VRAM: {vram_used:.1f}/{vram_total:.1f}GB" if DEVICE == "cuda" else ""))
-    stats.add_row("Dataset", TOOL_CONFIG["dataset"].split("/")[-1])
-    stats.add_row("LR", f"{lr:.2e}")
-    
-    # Loss section
-    trend = "↓" if len(loss_history) > 1 and loss_history[-1] < loss_history[-2] else "↑" if len(loss_history) > 1 else "─"
-    trend_color = "green" if trend == "↓" else "red" if trend == "↑" else "white"
-    sparkline = format_sparkline(loss_history)
-    
-    loss_text = Text()
-    loss_text.append(f"Loss: {loss:.4f}", style="bold red")
-    loss_text.append(f" │ Best: {best_loss:.4f}", style="green")
-    loss_text.append(f" │ Trend: ", style="white")
-    loss_text.append(trend, style=trend_color)
-    loss_text.append(f"\n{sparkline}", style="yellow")
-    
-    # Current example
-    query_short = query[:50] + "..." if len(query) > 50 else query
-    answer_short = answer[:50] + "..." if len(answer) > 50 else answer
-    
-    example_text = Text()
-    example_text.append("Query: ", style="cyan")
-    example_text.append(f"{query_short}\n", style="white")
-    example_text.append("Answer: ", style="green")
-    example_text.append(answer_short, style="dim")
-    
-    # Progress
+    # Calculate progress
     pct = step / max_steps * 100
     eta = timedelta(seconds=int((max_steps - step) * (elapsed / max(step, 1))))
     elapsed_fmt = str(timedelta(seconds=int(elapsed)))
     
-    progress_text = Text()
-    bar_width = 30
-    filled = int(bar_width * step / max_steps)
-    progress_text.append("█" * filled, style="magenta")
-    progress_text.append("░" * (bar_width - filled), style="dim")
-    progress_text.append(f" {pct:.1f}% │ {step}/{max_steps}\n", style="white")
-    progress_text.append(f"Speed: {speed:.0f} tok/s │ Elapsed: {elapsed_fmt} │ ETA: {eta}", style="dim")
+    # Trend indicator
+    trend = "▼" if len(loss_history) > 1 and loss_history[-1] < loss_history[-2] else "▲" if len(loss_history) > 1 else "-"
+    trend_color = "green" if trend == "▼" else "red" if trend == "▲" else "dim"
+    sparkline = format_sparkline(loss_history, width=30)
     
-    # Combine into panels
-    layout = Table.grid(padding=0)
+    # Main stats table
+    main_table = Table(box=box.ROUNDED, border_style="bright_black", padding=(0, 1), expand=True)
+    main_table.add_column("", style="dim", width=12)
+    main_table.add_column("", style="white")
+    main_table.add_column("", style="dim", width=12, justify="right")
+    main_table.add_column("", style="white", justify="right")
+    
+    # Row 1: Device & Loss
+    loss_str = f"[bold]{loss:.4f}[/bold]"
+    main_table.add_row(
+        "Device", gpu_name if DEVICE == "cuda" else DEVICE.upper(),
+        "Loss", loss_str
+    )
+    
+    # Row 2: Memory & Best
+    mem_str = f"{vram_used:.1f}/{vram_total:.1f} GB" if DEVICE == "cuda" else f"{ram:.1f} GB RAM"
+    best_str = f"[green]{best_loss:.4f}[/green] [{trend_color}]{trend}[/{trend_color}]"
+    main_table.add_row(
+        "VRAM" if DEVICE == "cuda" else "RAM", mem_str,
+        "Best", best_str
+    )
+    
+    # Row 3: LR & Speed
+    main_table.add_row(
+        "LR", f"{lr:.2e}",
+        "Speed", f"{speed:,.0f} tok/s"
+    )
+    
+    # Row 4: Dataset
+    main_table.add_row(
+        "Dataset", TOOL_CONFIG["dataset"].split("/")[-1],
+        "", ""
+    )
+    
+    # Current example
+    query_short = query[:60] + "..." if len(query) > 60 else query
+    answer_short = answer[:60] + "..." if len(answer) > 60 else answer
+    
+    example_text = Text()
+    example_text.append("Q: ", style="dim")
+    example_text.append(f"{query_short}\n", style="white")
+    example_text.append("A: ", style="dim")
+    example_text.append(answer_short, style="cyan")
+    
+    # Progress bar
+    bar_width = 40
+    filled = int(bar_width * step / max_steps)
+    bar = f"[magenta]{'━' * filled}[/magenta][dim]{'━' * (bar_width - filled)}[/dim]"
+    progress_str = f"{bar}  [bold]{pct:.1f}%[/bold]  {step:,}/{max_steps:,}"
+    time_str = f"[dim]Elapsed:[/dim] {elapsed_fmt}  [dim]ETA:[/dim] {eta}"
+    
+    # Sparkline
+    spark_text = Text()
+    spark_text.append(sparkline, style="yellow")
+    
+    # Build layout
+    layout = Table.grid(padding=0, expand=True)
     layout.add_column()
-    layout.add_row(Panel(stats, title="[bold magenta]🔧 HOPE Tool Fine-Tuning[/bold magenta]", subtitle="Stage 2", border_style="magenta"))
-    layout.add_row(Panel(loss_text, title="[bold yellow]📊 Loss[/bold yellow]", border_style="yellow"))
-    layout.add_row(Panel(example_text, title="[bold cyan]📝 Current Example[/bold cyan]", border_style="cyan"))
-    layout.add_row(Panel(progress_text, title="[bold green]⏱️ Progress[/bold green]", border_style="green"))
+    
+    # Header
+    header = Text()
+    header.append("Tool Fine-Tuning", style="bold magenta")
+    header.append("  │  ", style="dim")
+    header.append("Stage 2: Function Calling", style="dim italic")
+    
+    layout.add_row(Panel(header, box=box.HORIZONTALS, border_style="magenta", padding=(0, 1)))
+    layout.add_row(main_table)
+    layout.add_row(Panel(spark_text, title="[dim]Loss History[/dim]", box=box.ROUNDED, border_style="bright_black", padding=(0, 1)))
+    layout.add_row(Panel(example_text, title="[dim]Training Sample[/dim]", box=box.ROUNDED, border_style="bright_black", padding=(0, 1)))
+    layout.add_row(Panel(f"{progress_str}\n{time_str}", box=box.ROUNDED, border_style="magenta", padding=(0, 1)))
     
     return layout
 
@@ -187,8 +217,8 @@ def make_tool_dashboard(step, max_steps, loss, best_loss, loss_history, speed, l
 # ==========================================
 
 def train():
-    console.print("\n[bold magenta]═══ HOPE Tool Fine-Tuning (Stage 2) ═══[/bold magenta]")
-    console.print(f"Device: [cyan]{DEVICE}[/cyan]")
+    console.print("\n[bold magenta]Tool Fine-Tuning[/bold magenta] [dim]Stage 2[/dim]")
+    console.print(f"[dim]Device:[/dim] {DEVICE}")
     
     # Load model
     model = HOPE(CONFIG['granite_model'], CONFIG['d_model'], CONFIG['n_layers']).to(DEVICE)
