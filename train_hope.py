@@ -51,6 +51,10 @@ DEVICE = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is
 # ==========================================
 
 class SelfModifyingLayer(nn.Module):
+    """
+    Linear attention layer with O(N) complexity.
+    Uses the kernel trick: softmax(QK^T)V ≈ φ(Q)(φ(K)^T V)
+    """
     def __init__(self, dim):
         super().__init__()
         self.dim = dim
@@ -58,41 +62,40 @@ class SelfModifyingLayer(nn.Module):
         self.proj_k = nn.Linear(dim, dim)
         self.proj_v = nn.Linear(dim, dim)
         self.proj_out = nn.Linear(dim, dim)
-        self.decay_param = nn.Parameter(torch.tensor(0.0)) # Logits for sigmoid
+        self.norm = nn.LayerNorm(dim)  # Stabilize outputs for float16
+        self.scale = dim ** -0.5
 
     def forward(self, x):
         batch_size, seq_len, dim = x.shape
         q, k, v = self.proj_q(x), self.proj_k(x), self.proj_v(x)
-        k = F.elu(k) + 1.0 
-        decay_value = torch.sigmoid(self.decay_param)
         
-        # JIT-compiled recurrent loop for stability and speed
-        # This replaces the numerically unstable power-based vectorization
-        out = self._recurrent_forward(q, k, v, decay_value)
+        # Scale inputs to prevent explosion
+        q = q * self.scale
+        
+        # Feature map: ELU + 1 (ensures positive values for linear attention)
+        q = F.elu(q) + 1.0
+        k = F.elu(k) + 1.0
+        
+        # Normalize k to unit length per position (prevents accumulation explosion)
+        k = k / (k.norm(dim=-1, keepdim=True).clamp(min=1e-6))
+        
+        # Linear attention: O(N*D^2) instead of O(N^2*D)
+        # Compute K^T @ V first: [B, D, D]
+        kv = torch.einsum('bnd,bne->bde', k, v)  # [B, D, D]
+        
+        # Then Q @ (K^T V): [B, N, D]
+        out = torch.einsum('bnd,bde->bne', q, kv)  # [B, N, D]
+        
+        # Normalize by sum of keys (for proper attention distribution)
+        k_sum = k.sum(dim=1, keepdim=True)  # [B, 1, D]
+        normalizer = torch.einsum('bnd,bmd->bnm', q, k_sum).squeeze(-1)  # [B, N]
+        normalizer = normalizer.clamp(min=1e-6)  # Prevent division by zero
+        out = out / normalizer.unsqueeze(-1)
+        
+        # LayerNorm to stabilize for float16
+        out = self.norm(out)
         
         return self.proj_out(out)
-
-    @torch.jit.export
-    def _recurrent_forward(self, q, k, v, decay):
-        # type: (Tensor, Tensor, Tensor, Tensor) -> Tensor
-        batch_size, seq_len, dim = q.shape
-        memory = torch.zeros(batch_size, dim, dim, device=q.device, dtype=q.dtype)
-        outputs = torch.zeros_like(q)
-        
-        for t in range(seq_len):
-            q_t = q[:, t, :].unsqueeze(1) # [B, 1, D]
-            k_t = k[:, t, :].unsqueeze(1) # [B, 1, D]
-            v_t = v[:, t, :].unsqueeze(1) # [B, 1, D]
-            
-            # Read out from memory
-            read_out = torch.bmm(q_t, memory) # [B, 1, D]
-            outputs[:, t, :] = read_out.squeeze(1)
-            
-            # Update memory
-            update = torch.bmm(k_t.transpose(1, 2), v_t) # [B, D, D]
-            memory = decay * memory + update
-            
-        return outputs
 
 class ContinuumMemoryBlock(nn.Module):
     def __init__(self, dim, expansion=4):
@@ -112,7 +115,7 @@ class HOPE(nn.Module):
     def __init__(self, granite_model_name, d_model, n_layers):
         super().__init__()
         print(f"Loading Granite Backbone: {granite_model_name}...")
-        self.granite = SentenceTransformer(granite_model_name)
+        self.granite = SentenceTransformer(granite_model_name, device=DEVICE)
         
         # Freeze Granite weights (Slow Memory)
         for param in self.granite.parameters():
@@ -327,7 +330,7 @@ def train():
     
     loader = DataLoader(dataset, batch_size=CONFIG['batch_size'])
     
-    scaler = torch.cuda.amp.GradScaler() if DEVICE == "cuda" else None
+    scaler = torch.amp.GradScaler('cuda') if DEVICE == "cuda" else None
     
     model.train()
     iter_loader = iter(loader)
@@ -383,6 +386,9 @@ def train():
                 
                 running_loss += loss.item()
 
+            # Gradient clipping to prevent explosion
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            
             if scaler:
                 scaler.step(optimizer)
                 scaler.update()
