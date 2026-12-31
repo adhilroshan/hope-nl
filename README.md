@@ -32,6 +32,14 @@
 
 ---
 
+## 📍 Current Status
+
+- **State:** Complete research prototype (last updated January 2026)
+- **Checkpoints:** Not committed to the repo; run `train_hope.py` (saves `hope_granite_hybrid.pth`) and `train_tools.py` locally.
+- **UI:** CLI chat (`chat.py`) and optional Gradio interface (`app.py`) included.
+
+---
+
 ## 🏗️ Architecture
 
 ```
@@ -142,12 +150,14 @@ HOPE: The weather in Tokyo is partly cloudy with a temperature of 18°C.
 
 ### Available Tools
 
-| Tool | Description | Example Arguments |
-|------|-------------|-------------------|
-| `weather` | Get current weather | `{"city": "Paris"}` |
-| `iot_control` | Smart home control | `{"device": "lights", "action": "on"}` |
-| `calculator` | Math operations | `{"expression": "sqrt(144) + 5"}` |
-| `search` | Web search | `{"query": "latest AI news"}` |
+Defined in `tools.py`:
+
+| Tool | Description | Arguments |
+|------|-------------|-----------|
+| `weather_api` | Get current weather | `city: str` |
+| `iot_control` | Smart home control | `device: str, state: str` |
+| `calculator` | Basic math operations | `operation: str, a: float, b: float` |
+| `search` | Web search | `query: str` |
 
 ---
 
